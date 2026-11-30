@@ -1,0 +1,21 @@
+{
+  "title": "Rim Shot",
+  "tagline": "Thirty seconds. One wastebasket. Make it count.",
+  "miss": [
+    "So close. Still terrible.",
+    "The rim says hi.",
+    "The floor was wide open.",
+    "That sounded better than it looked.",
+    "At least the bin got a say.",
+    "Oh, come on. It was right there."
+  ],
+  "hit": [
+    "Right in the bin.",
+    "That'll make the highlight reel.",
+    "Look at you, recycling.",
+    "Put that on your résumé.",
+    "The desk crowd goes wild.",
+    "Now do it again."
+  ],
+  "gameover": "Time’s up. Somebody tell the cleaning crew."
+}
