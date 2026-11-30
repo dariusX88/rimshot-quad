@@ -1,0 +1,844 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Rim Shot</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#E7E4DC;
+    touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;}
+  canvas{display:block;position:fixed;inset:0;width:100vw;height:100vh;touch-action:none;}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(function(){
+"use strict";
+
+// ---------- Config ----------
+const W = 1080, H = 1920;               // logical world (portrait 9:16)
+const GRAVITY = 3400;                    // px/s^2 - snappy crumpled-paper lob (~0.8s flights)
+const DRAG = 0.992;                      // per 60fps frame (less floaty hang)
+const RIM_REST = 0.55;
+const WALL_REST = 0.4;
+const FLOOR_REST = 0.42;
+const FLOOR_Y = 1765;
+const BALL_R = 40;
+const LIP_R = 11;
+const SPAWN = {x: 140, y: 952};          // resting on the front edge of the oak desk
+const ROUND_TIME = 30;
+const RELOAD = 0.35;
+const BIN_TOP_W = 260, BIN_BOT_W = 196, BIN_H = 300;
+// Rim geometry measured on assets/bin.png (512px art space): widest point of the metal lip,
+// and the dark mouth ellipse whose lower arc is the inner edge of the front rim.
+const ART = 512, RIM_ART_Y = 69, MOUTH = {cx:255, cy:62, rx:180, ry:24};
+const BIN_POSITIONS = [700, 620, 800, 560, 860, 660, 760];
+const PARAMS = new URLSearchParams(location.search);
+const DEMO = PARAMS.get('demo') === '1';
+
+const PAL = {wall:'#E7E4DC', oak:'#B89066', black:'#1E1D1B', metal:'#7C8083', paper:'#F5F4F0', gold:'#F2C14E'};
+
+// ---------- Copy ----------
+const COPY = {
+  title: 'Rim Shot',
+  tagline: 'Thirty seconds. One wastebasket. Make it count.',
+  miss: ['So close. Still terrible.','The rim says hi.','The floor was wide open.',
+         'That sounded better than it looked.','At least the bin got a say.','Oh, come on. It was right there.'],
+  hit: ['Right in the bin.','That’ll make the highlight reel.','Look at you, recycling.',
+        'Put that on your résumé.','The desk crowd goes wild.','Now do it again.'],
+  gameover: 'Time’s up. Somebody tell the cleaning crew.'
+};
+// Lines that reference the rim/bin only make sense when the ball actually touched a rim collider.
+const RIM_LINE = /\b(rim|lip|clank|clink|bin got)\b/i;
+function missLine(hitRim){
+  const pool = COPY.miss.filter(l => hitRim ? RIM_LINE.test(l) : !RIM_LINE.test(l));
+  return pick(pool.length ? pool : COPY.miss);
+}
+function applyCopy(j){
+  if(!j || typeof j !== 'object') return;
+  if(typeof j.title === 'string') COPY.title = j.title;
+  if(typeof j.tagline === 'string') COPY.tagline = j.tagline;
+  const miss = j.miss_lines || j.miss || j.missLines;
+  const hit = j.hit_lines || j.hit || j.hitLines;
+  const go = j.game_over_line || j.gameover || j.game_over || j.gameOver;
+  if(Array.isArray(miss) && miss.length) COPY.miss = miss.filter(s=>typeof s==='string');
+  if(Array.isArray(hit) && hit.length) COPY.hit = hit.filter(s=>typeof s==='string');
+  if(typeof go === 'string') COPY.gameover = go;
+}
+try{
+  fetch('assets/copy.json',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(applyCopy).catch(()=>{});
+}catch(e){}
+
+// ---------- Images ----------
+const IMG = {};
+function loadImg(key, src, onload){
+  const im = new Image();
+  im.onload = ()=>{ IMG[key] = im; if(onload) onload(im); };
+  im.onerror = ()=>{ IMG[key] = null; };
+  im.src = src;
+}
+// Opaque bbox of the bin art (fractions), so the drawn bin lines up with the physics rim.
+let binBox = {x0:62/512, y0:31/512, x1:449/512, y1:479/512};
+loadImg('bg','assets/background.png');
+loadImg('ball','assets/ball.png');
+loadImg('bin','assets/bin.png', im=>{
+  try{
+    const n = 128, cv = document.createElement('canvas'); cv.width = cv.height = n;
+    const g = cv.getContext('2d'); g.drawImage(im,0,0,n,n);
+    const d = g.getImageData(0,0,n,n).data;
+    let x0=n,y0=n,x1=-1,y1=-1;
+    for(let y=0;y<n;y++) for(let x=0;x<n;x++){
+      if(d[(y*n+x)*4+3] > 40){ if(x<x0)x0=x; if(x>x1)x1=x; if(y<y0)y0=y; if(y>y1)y1=y; }
+    }
+    if(x1>x0 && y1>y0 && (x1-x0)>n*0.2) binBox = {x0:x0/n, y0:y0/n, x1:(x1+1)/n, y1:(y1+1)/n};
+  }catch(e){ /* tainted canvas on file:// - keep default bbox */ }
+});
+
+// ---------- Audio (synthesized) ----------
+let AC = null;
+function audio(){
+  if(!AC){ try{ AC = new (window.AudioContext||window.webkitAudioContext)(); }catch(e){ AC = null; } }
+  if(AC && AC.state === 'suspended') AC.resume();
+  return AC;
+}
+function clink(vol){
+  const ac = audio(); if(!ac) return; const t = ac.currentTime;
+  [[1850,1],[2780,0.6],[4150,0.35],[5300,0.2]].forEach(([f,a])=>{
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type='sine'; o.frequency.value = f*(0.98+Math.random()*0.04);
+    g.gain.setValueAtTime(0.0001,t); g.gain.exponentialRampToValueAtTime(0.22*a*vol,t+0.004);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+0.45);
+    o.connect(g).connect(ac.destination); o.start(t); o.stop(t+0.5);
+  });
+}
+function noiseBurst(dur, freq, q, vol, type){
+  const ac = audio(); if(!ac) return; const t = ac.currentTime;
+  const len = Math.floor(ac.sampleRate*dur), buf = ac.createBuffer(1,len,ac.sampleRate), ch = buf.getChannelData(0);
+  for(let i=0;i<len;i++) ch[i] = (Math.random()*2-1)*Math.pow(1-i/len,2);
+  const s = ac.createBufferSource(); s.buffer = buf;
+  const f = ac.createBiquadFilter(); f.type = type||'bandpass'; f.frequency.value = freq; f.Q.value = q;
+  const g = ac.createGain(); g.gain.value = vol;
+  s.connect(f).connect(g).connect(ac.destination); s.start(t);
+}
+function thud(){ noiseBurst(0.12, 260, 1.2, 0.5, 'lowpass'); }
+function swish(){ noiseBurst(0.35, 2200, 0.8, 0.35); }
+function cheer(){
+  const ac = audio(); if(!ac) return; const t = ac.currentTime;
+  [523,659,784].forEach((f,i)=>{
+    const o=ac.createOscillator(), g=ac.createGain(); o.type='triangle'; o.frequency.value=f;
+    g.gain.setValueAtTime(0.0001,t+i*0.07); g.gain.exponentialRampToValueAtTime(0.12,t+i*0.07+0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+i*0.07+0.25);
+    o.connect(g).connect(ac.destination); o.start(t+i*0.07); o.stop(t+i*0.07+0.3);
+  });
+}
+
+// ---------- Canvas / scaling ----------
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let scale = 1, offX = 0, offY = 0, dpr = 1, safeTop = 0;
+const safeProbe = document.createElement('div');
+safeProbe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;visibility:hidden;padding-top:env(safe-area-inset-top,0px)';
+document.body.appendChild(safeProbe);
+function resize(){
+  safeTop = parseFloat(getComputedStyle(safeProbe).paddingTop) || 0;
+  dpr = Math.min(window.devicePixelRatio||1, 2.5);
+  const vw = window.innerWidth, vh = window.innerHeight;
+  cv.width = Math.round(vw*dpr); cv.height = Math.round(vh*dpr);
+  scale = Math.min(vw/W, vh/H);
+  offX = (vw - W*scale)/2; offY = vh - H*scale;   // anchor world to bottom; extra height shows wall above
+}
+window.addEventListener('resize', resize); resize();
+function toWorld(cx, cy){ return {x:(cx-offX)/scale, y:(cy-offY)/scale}; }
+// World-space y of the top of the screen (negative when the viewport is taller than 9:16),
+// plus the device safe-area inset - the HUD hangs from here, not from the top of the 9:16 art.
+function hudTop(){ return (safeTop - offY)/scale; }
+
+// ---------- State ----------
+const S = {
+  phase: 'title',        // title | play | over
+  time: ROUND_TIME, score: 0, streak: 0, best: 0, makes: 0, shots: 0,
+  binX: BIN_POSITIONS[0], binTargetX: BIN_POSITIONS[0], binPosIdx: 0,
+  wobble: 0, wobbleV: 0, wobX: 0, wobXV: 0, goldFlash: 0, rimRing: 0,
+  ball: null, reload: 0, bubble: null, popups: [], aim: null, aimFade: 0,
+  shake: 0, overT: 0, demoT: 0.8, clock: 0
+};
+try{ S.best = +localStorage.getItem('rimshot_best') || 0; }catch(e){}
+
+function bin(){
+  // geometry of the current bin (world coords)
+  const cx = S.binX, top = FLOOR_Y - BIN_H;
+  const dh = BIN_H/(binBox.y1 - binBox.y0);
+  const rimY = top + (RIM_ART_Y/ART - binBox.y0)*dh;   // painted metal lip, not the art's bbox top
+  return {
+    cx, top, bottom: FLOOR_Y, rimY,
+    lipL: {x: cx - BIN_TOP_W/2 + LIP_R, y: rimY},
+    lipR: {x: cx + BIN_TOP_W/2 - LIP_R, y: rimY},
+    botL: {x: cx - BIN_BOT_W/2, y: FLOOR_Y},
+    botR: {x: cx + BIN_BOT_W/2, y: FLOOR_Y}
+  };
+}
+
+function multFor(streak){
+  if(streak >= 9) return 5; if(streak >= 7) return 4; if(streak >= 5) return 3; if(streak >= 3) return 2; return 1;
+}
+function pick(arr){ return arr[Math.floor(Math.random()*arr.length)]; }
+
+function newBall(){
+  S.ball = {x: SPAWN.x, y: SPAWN.y, vx:0, vy:0, rot: Math.random()*6.28, spin:0,
+            state:'ready', touchedRim:false, hitRim:false, rimHits:0, inT:0, floorHits:0, t:0, resolvedT:0, scored:false, resolved:false};
+}
+function startRound(){
+  S.phase = 'play'; S.time = ROUND_TIME; S.score = 0; S.streak = 0; S.makes = 0; S.shots = 0;
+  S.binPosIdx = 0; S.binX = S.binTargetX = BIN_POSITIONS[0];
+  S.bubble = null; S.popups = []; S.demoT = 0.6; S.goldFlash = 0; S.rimRing = 0;
+  newBall();
+}
+function endRound(){
+  S.phase = 'over'; S.overT = 0; S.aim = null;
+  if(S.score > S.best){ S.best = S.score; try{ localStorage.setItem('rimshot_best', S.best); }catch(e){} }
+  showBubble(COPY.gameover, 'over', 99);
+}
+
+function showBubble(text, kind, dur){ S.bubble = {text, kind, t:0, dur: dur||1.8}; }
+// fade the reaction out quickly once the player starts the next aim/throw
+function dismissBubble(){ const B = S.bubble; if(B && B.kind !== 'over' && B.dur - B.t > 0.18) B.dur = B.t + 0.18; }
+
+function launch(vx, vy){
+  if(!S.ball || S.ball.state !== 'ready') return;
+  if(S.phase === 'title') startRound();
+  if(S.phase !== 'play') return;
+  const b = S.ball;
+  const sp = Math.hypot(vx,vy), maxS = 3600;
+  if(sp > maxS){ vx *= maxS/sp; vy *= maxS/sp; }
+  b.vx = vx; b.vy = vy; b.spin = (vx/600) * (0.7+Math.random()*0.6);
+  b.state = 'flying'; S.shots++;
+  dismissBubble();
+  S.aimFade = 0.25;
+}
+
+// ---------- Physics ----------
+function collideCircle(b, c, r, rest){
+  const dx = b.x - c.x, dy = b.y - c.y, d = Math.hypot(dx,dy), min = BALL_R + r;
+  if(d < min && d > 0.0001){
+    const nx = dx/d, ny = dy/d;
+    b.x = c.x + nx*min; b.y = c.y + ny*min;
+    const vn = b.vx*nx + b.vy*ny;
+    if(vn < 0){
+      const tx = -ny, ty = nx, vt = b.vx*tx + b.vy*ty;
+      b.vx = (-vn*rest)*nx + vt*0.92*tx;
+      b.vy = (-vn*rest)*ny + vt*0.92*ty;
+      b.spin += vt/300;
+      collideCircle.nx = nx; collideCircle.ny = ny;
+      return -vn;
+    }
+  }
+  return 0;
+}
+function collideSeg(b, a, c, rest){
+  const ex = c.x-a.x, ey = c.y-a.y, L2 = ex*ex+ey*ey;
+  let t = ((b.x-a.x)*ex + (b.y-a.y)*ey)/L2; t = Math.max(0,Math.min(1,t));
+  return collideCircle(b, {x:a.x+ex*t, y:a.y+ey*t}, 3, rest);
+}
+
+// Kick the bin's damped wobble spring: torque about the base from the ball hitting point c along normal n.
+function kickBin(c, nx, ny, impact){
+  const G = bin(), rx = c.x - G.cx, ry = c.y - G.bottom;
+  const fx = -nx*impact, fy = -ny*impact;           // force on the bin (opposite the ball's push-off)
+  const torque = rx*fy - ry*fx;
+  S.wobbleV += Math.max(-1.8, Math.min(1.8, torque/150000));
+  S.wobXV += Math.max(-170, Math.min(170, fx*0.3));
+}
+function onRimHit(impact, c){
+  const b = S.ball;
+  b.touchedRim = true; b.hitRim = true; b.rimHits++;
+  clink(Math.min(1, 0.35 + impact/900));
+  kickBin(c, collideCircle.nx, collideCircle.ny, Math.max(impact, 260));
+}
+
+function stepBall(dt){
+  const b = S.ball; if(!b) return;
+  b.t += dt;
+  if(b.state === 'ready') return;
+  const G = bin();
+  if(b.state === 'in'){
+    // falling inside the bin
+    b.inT += dt;
+    b.vy += GRAVITY*0.35*dt; b.vx *= 0.9;          // paper settles into the bin rather than plummeting
+    b.x += b.vx*dt; b.y += b.vy*dt;
+    const frac = Math.min(1, Math.max(0,(b.y - G.top)/BIN_H));
+    const halfIn = (BIN_TOP_W/2 + (BIN_BOT_W-BIN_TOP_W)/2*frac) - BALL_R - 12;
+    if(b.x < G.cx - halfIn){ b.x = G.cx - halfIn; b.vx = Math.abs(b.vx)*0.3; }
+    if(b.x > G.cx + halfIn){ b.x = G.cx + halfIn; b.vx = -Math.abs(b.vx)*0.3; }
+    if(b.y > FLOOR_Y - BALL_R - 16){ b.y = FLOOR_Y - BALL_R - 16; b.vy = 0; }
+    b.rot += b.spin*dt;
+    return;
+  }
+  const prevY = b.y;
+  const dragF = Math.pow(DRAG, dt*60);
+  b.vy += GRAVITY*dt;
+  b.vx *= dragF; b.vy *= dragF;
+  b.x += b.vx*dt; b.y += b.vy*dt;
+  b.rot += b.spin*dt;
+
+  // rim lips
+  const iL = collideCircle(b, G.lipL, LIP_R, RIM_REST);
+  if(iL > 25) onRimHit(iL, G.lipL);
+  const iR = collideCircle(b, G.lipR, LIP_R, RIM_REST);
+  if(iR > 25) onRimHit(iR, G.lipR);
+  // outer walls of bin (tapered metal sides)
+  const wl = collideSeg(b, G.lipL, G.botL, WALL_REST), wr = collideSeg(b, G.lipR, G.botR, WALL_REST);
+  if(wl + wr > 120){ clink(Math.min(0.7, (wl+wr)/1500)); kickBin({x: wl>wr ? G.botL.x : G.botR.x, y: G.rimY + BIN_H*0.4}, collideCircle.nx, collideCircle.ny, wl+wr); b.touchedRim = true; }
+
+  // scoring: center crosses down through the mouth between the lips
+  if(!b.scored && prevY < G.rimY && b.y >= G.rimY && b.vy > 0 &&
+     b.x > G.lipL.x + LIP_R*0.5 && b.x < G.lipR.x - LIP_R*0.5){
+    score(b);
+    return;
+  }
+
+  // floor
+  if(b.y > FLOOR_Y - BALL_R){
+    b.y = FLOOR_Y - BALL_R;
+    if(b.vy > 0){
+      const imp2 = b.vy;
+      b.vy = -b.vy*FLOOR_REST; b.vx *= 0.78; b.spin = b.vx/BALL_R*0.6;
+      if(imp2 > 120){ thud(); }
+      b.floorHits++;
+      if(b.floorHits === 1) miss(b);
+    }
+    if(Math.abs(b.vy) < 60) b.vy = 0;
+  }
+  // screen walls
+  if(b.x < BALL_R){ b.x = BALL_R; b.vx = Math.abs(b.vx)*0.5; }
+  if(b.x > W - BALL_R){ b.x = W - BALL_R; b.vx = -Math.abs(b.vx)*0.5; }
+  // safety timeout
+  if(!b.resolved && b.t > 4.5) miss(b);
+}
+
+function score(b){
+  b.scored = true; b.resolved = true; b.state = 'in'; b.resolvedT = S.clock;
+  b.vx *= 0.3; b.vy = Math.min(b.vy, 260);
+  S.streak++; S.makes++;
+  const base = b.hitRim ? 75 : 100;
+  const m = multFor(S.streak);
+  const pts = base*m;
+  S.score += pts;
+  if(m > 1){ S.goldFlash = 1; S.rimRing = 1; }   // brief hollow golden rim pulse, fades in ~0.45s
+  if(b.hitRim) clink(0.6); else swish();
+  if(m > 1 || S.streak === 3) cheer();
+  S.wobbleV += (Math.random()<0.5?-1:1)*0.35;
+  S.popups.push({text: (b.hitRim ? 'RIM-IN ' : 'SWISH! ') + '+' + pts, x: S.binX, y: FLOOR_Y - BIN_H - 70, t:0, gold: m>1});
+  showBubble(pick(COPY.hit), 'hit', 1.6);
+  if(S.makes % 3 === 0){
+    S.binPosIdx = (S.binPosIdx + 1) % BIN_POSITIONS.length;
+    S.pendingBinMove = BIN_POSITIONS[S.binPosIdx];
+  }
+}
+function miss(b){
+  if(b.resolved) return;
+  b.resolved = true; b.resolvedT = S.clock;
+  const lipOut = b.hitRim;
+  S.shake = lipOut ? 0.25 : 0.12;
+  const hadStreak = S.streak;
+  S.streak = 0;
+  S.popups.push({text: lipOut ? 'LIP-OUT' : 'MISS', x: Math.min(W-150, Math.max(150, b.x)), y: FLOOR_Y - 150, t:0, gold:false, miss:true});
+  if(hadStreak >= 3) S.popups.push({text: 'STREAK LOST', x: Math.min(W-200, Math.max(200, S.binX)), y: FLOOR_Y - BIN_H - 170, t:0, miss:true});
+  showBubble(missLine(b.hitRim), 'miss', 1.8);
+}
+
+// ---------- Input ----------
+let drag = null;
+function pointerPos(e){ const r = cv.getBoundingClientRect(); return toWorld(e.clientX - r.left, e.clientY - r.top); }
+function dragVelocity(d){
+  // Drag/flick vector from where you pressed to where you are, scaled to launch speed.
+  // Flick speed adds a bonus so quick swipes go a bit further.
+  const dx = d.cur.x - d.start.x, dy = d.cur.y - d.start.y;
+  const k = 4.6;
+  let vx = dx*k, vy = dy*k;
+  const sp = Math.hypot(vx,vy);
+  if(sp > 3600){ vx *= 3600/sp; vy *= 3600/sp; }
+  return {vx, vy};
+}
+cv.addEventListener('pointerdown', e=>{
+  e.preventDefault(); audio();
+  if(DEMO) return;
+  const p = pointerPos(e);
+  if(S.phase === 'over'){ if(S.overT > 0.8) startRound(); return; }
+  drag = {id:e.pointerId, start:p, cur:p, t0:performance.now(), samples:[{p, t:performance.now()}]};
+  dismissBubble();
+  try{ cv.setPointerCapture(e.pointerId); }catch(_){}
+});
+cv.addEventListener('pointermove', e=>{
+  if(!drag || e.pointerId !== drag.id) return;
+  e.preventDefault();
+  drag.cur = pointerPos(e);
+  drag.samples.push({p:drag.cur, t:performance.now()});
+  if(drag.samples.length > 12) drag.samples.shift();
+});
+function endDrag(e){
+  if(!drag || e.pointerId !== drag.id) return;
+  e.preventDefault();
+  const d = drag; drag = null;
+  const dx = d.cur.x - d.start.x, dy = d.cur.y - d.start.y;
+  if(Math.hypot(dx,dy) < 30 || dy > -10){ if(S.phase==='title' && Math.hypot(dx,dy)<30){} return; }
+  const v = dragVelocity(d);
+  // flick bonus from release speed (last ~90ms)
+  const now = performance.now(); let s0 = d.samples[0];
+  for(const s of d.samples){ if(now - s.t < 90){ s0 = s; break; } }
+  const dtf = Math.max(0.016,(now - s0.t)/1000);
+  const fs = Math.hypot(d.cur.x - s0.p.x, d.cur.y - s0.p.y)/dtf;
+  const bonus = 1 + Math.min(0.12, fs/30000);
+  S.aim = {vx:v.vx, vy:v.vy};
+  launch(v.vx*bonus, v.vy*bonus);
+}
+cv.addEventListener('pointerup', endDrag);
+cv.addEventListener('pointercancel', e=>{ if(drag && e.pointerId===drag.id) drag=null; });
+window.addEventListener('keydown', e=>{
+  if((e.key===' '||e.key==='Enter') && S.phase==='over' && S.overT>0.8) startRound();
+});
+
+// ---------- Demo autopilot ----------
+// Solve launch speed for a given angle so the ball's centre crosses the mouth at binX (no-collision sim).
+function crossX(vx, vy){
+  let x = SPAWN.x, y = SPAWN.y; const dt = 1/240, mouthY = bin().rimY;
+  const dragF = Math.pow(DRAG, dt*60);
+  for(let i=0;i<2400;i++){
+    const py = y;
+    vy += GRAVITY*dt; vx *= dragF; vy *= dragF; x += vx*dt; y += vy*dt;
+    if(vy > 0 && py < mouthY && y >= mouthY) return x;
+    if(y > H) break;
+  }
+  return -1e9;
+}
+function solveSpeed(angle, targetX){
+  let lo = 300, hi = 4200;
+  for(let i=0;i<40;i++){
+    const mid = (lo+hi)/2;
+    const x = crossX(Math.cos(angle)*mid, -Math.sin(angle)*mid);
+    if(x < targetX) lo = mid; else hi = mid;
+  }
+  return (lo+hi)/2;
+}
+let demoPlan = [];
+function demoThrow(){
+  if(demoPlan.length === 0){
+    // shuffled bag: ~half makes, misses split between lip-outs and floor bounces
+    demoPlan = ['hit','hit','hit','lip','lip','short','hit','long','lip','short'];
+    for(let i=demoPlan.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [demoPlan[i],demoPlan[j]]=[demoPlan[j],demoPlan[i]]; }
+  }
+  const kind = demoPlan.pop();
+  const ang = (40 + Math.random()*12) * Math.PI/180;
+  let tx = S.binX;
+  if(kind === 'hit') tx += (Math.random()*2-1)*28;
+  else if(kind === 'lip') tx += (Math.random()<0.5?-1:1)*(BIN_TOP_W/2 - 10 + (Math.random()*2-1)*14);
+  else if(kind === 'short') tx -= BIN_TOP_W/2 + 70 + Math.random()*120;
+  else tx += BIN_TOP_W/2 + 60 + Math.random()*120;
+  const sp = solveSpeed(ang, tx);
+  const vx = Math.cos(ang)*sp, vy = -Math.sin(ang)*sp;
+  S.aim = {vx, vy};
+  // fake finger trail for the recording
+  S.demoFinger = {t:0, vx, vy};
+  launch(vx, vy);
+}
+
+// ---------- Update ----------
+function update(dt){
+  S.clock += dt;
+  if(S.phase === 'play'){
+    S.time -= dt;
+    if(S.time <= 0){ S.time = 0; endRound(); }
+  } else if(S.phase === 'over'){
+    S.overT += dt;
+    if(DEMO && S.overT > 4.5) startRound();
+  }
+  // demo: start immediately
+  if(DEMO && S.phase === 'title' && S.clock > 0.6){ startRound(); }
+
+  // physics substeps
+  const steps = Math.max(1, Math.ceil(dt/(1/240)));
+  for(let i=0;i<steps;i++) stepBall(dt/steps);
+
+  const b = S.ball;
+  if(b && b.resolved && S.clock - b.resolvedT > (b.scored ? 0.55 : 0.75)){
+    // shot resolved: auto reload
+    if(S.reload <= 0) S.reload = RELOAD;
+  }
+  if(S.reload > 0){
+    S.reload -= dt;
+    if(S.reload <= 0){
+      S.reload = 0;
+      if(S.pendingBinMove){ S.binTargetX = S.pendingBinMove; S.pendingBinMove = null; }
+      if(S.phase !== 'over') newBall(); else S.ball = null;
+    }
+  }
+  // bin slide
+  S.binX += (S.binTargetX - S.binX) * Math.min(1, dt*6);
+  // damped wobble springs (rotation about the base + small horizontal jiggle), substepped
+  for(let i=0;i<4;i++){
+    const h = dt/4;
+    S.wobbleV += (-S.wobble*620 - S.wobbleV*9) * h;  S.wobble += S.wobbleV*h;
+    S.wobXV  += (-S.wobX*900 - S.wobXV*14) * h;     S.wobX  += S.wobXV*h;
+  }
+  S.goldFlash = Math.max(0, S.goldFlash - dt*1.4);
+  S.rimRing = Math.max(0, S.rimRing - dt/0.45);
+  S.shake = Math.max(0, S.shake - dt);
+  S.aimFade = Math.max(0, S.aimFade - dt);
+  if(S.bubble){ S.bubble.t += dt; if(S.bubble.t > S.bubble.dur && S.bubble.kind !== 'over') S.bubble = null; }
+  S.popups.forEach(p=>p.t+=dt); S.popups = S.popups.filter(p=>p.t<1.2);
+  if(S.demoFinger){ S.demoFinger.t += dt; if(S.demoFinger.t > 0.5) S.demoFinger = null; }
+
+  if(DEMO && S.phase === 'play'){
+    S.demoT -= dt;
+    if(S.demoT <= 0.25 && S.ball && S.ball.state === 'ready') dismissBubble();
+    if(S.demoT <= 0 && S.ball && S.ball.state === 'ready' && S.time > 0.4){
+      demoThrow(); S.demoT = 1.6;
+    }
+  }
+}
+
+// ---------- Rendering ----------
+function rr(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+
+function drawBackground(){
+  if(IMG.bg){
+    const im = IMG.bg, sx = im.width/W, sy = im.height/H;
+    const extT = Math.max(0, offY/scale) + 40, extS = Math.max(0, offX/scale) + 40;
+    ctx.drawImage(im, 0, 0, W, H);
+    // Viewport taller than 9:16: mirror the upper wall upward so the wall tone runs seamlessly to y=0.
+    if(offY > 0.5){
+      const h = Math.min(extT, 280);   // rows 0-280 of the art are plain wall (frame/shelf start lower)
+      ctx.save(); ctx.scale(1,-1);
+      ctx.drawImage(im, 0, 0, im.width, h*sy, 0, 0, W, h);
+      if(extT > h) ctx.drawImage(im, 0, h*sy - 1, im.width, 1, 0, h, W, extT - h);  // stretch last row beyond
+      ctx.restore();
+    }
+    // Viewport wider than 9:16: mirror the sides outward.
+    if(offX > 0.5){
+      const w = Math.min(extS, W*0.5);
+      ctx.save(); ctx.scale(-1,1);
+      ctx.drawImage(im, 0, 0, w*sx, im.height, 0, 0, w, H);
+      ctx.restore();
+      ctx.save(); ctx.translate(2*W, 0); ctx.scale(-1,1);
+      ctx.drawImage(im, im.width - w*sx, 0, w*sx, im.height, W, 0, w, H);
+      ctx.restore();
+    }
+    return;
+  }
+  // fallback illustrated room
+  ctx.fillStyle = PAL.wall; ctx.fillRect(0,0,W,H);
+  // baseboard + floor
+  const fy = FLOOR_Y - 120;
+  ctx.fillStyle = '#d8d3c8'; ctx.fillRect(0, fy-18, W, 18);
+  const fg = ctx.createLinearGradient(0,fy,0,H); fg.addColorStop(0,'#a77f57'); fg.addColorStop(1,PAL.oak);
+  ctx.fillStyle = fg; ctx.fillRect(0, fy, W, H-fy);
+  ctx.strokeStyle = 'rgba(80,50,25,0.18)'; ctx.lineWidth = 3;
+  for(let i=0;i<9;i++){ const y = fy + 30 + i*i*4 + i*16; ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+  // framed forest print
+  ctx.fillStyle = PAL.black; ctx.fillRect(380, 430, 380, 470);
+  ctx.fillStyle = '#f0efea'; ctx.fillRect(402, 452, 336, 426);
+  ctx.fillStyle = '#9a9a96'; ctx.fillRect(432, 482, 276, 366);
+  ctx.fillStyle = '#4a4a47';
+  for(let i=0;i<7;i++){ const x = 445 + i*40; ctx.beginPath(); ctx.moveTo(x, 848); ctx.lineTo(x+18, 560 + (i%3)*40); ctx.lineTo(x+36, 848); ctx.fill(); }
+  // shelf far right
+  ctx.fillStyle = PAL.black; ctx.fillRect(960, 700, 120, 16); ctx.fillRect(960, 900, 120, 16);
+  ctx.fillRect(1000, 640, 30, 60); ctx.fillStyle='#8b6b4a'; ctx.fillRect(1040, 860, 26, 40);
+  // desk (left)
+  ctx.fillStyle = PAL.oak; ctx.fillRect(-20, SPAWN.y + BALL_R, 430, 40);
+  ctx.fillStyle = '#9c7650'; ctx.fillRect(-20, SPAWN.y + BALL_R + 40, 430, 14);
+  ctx.fillStyle = '#8a6844'; ctx.fillRect(360, SPAWN.y + BALL_R + 54, 26, FLOOR_Y - SPAWN.y - 100);
+  // lamp
+  ctx.fillStyle = PAL.black; ctx.fillRect(60, SPAWN.y + BALL_R - 14, 90, 14);
+  ctx.save(); ctx.strokeStyle = PAL.black; ctx.lineWidth = 12; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(105, SPAWN.y + BALL_R - 14); ctx.lineTo(80, 1190); ctx.lineTo(170, 1110); ctx.stroke(); ctx.restore();
+  ctx.beginPath(); ctx.moveTo(140,1080); ctx.lineTo(230,1110); ctx.lineTo(190,1170); ctx.closePath(); ctx.fill();
+  // plant
+  ctx.fillStyle = '#e9e6df'; rr(300, SPAWN.y - 50, 80, 90, 10); ctx.fill();
+  ctx.fillStyle = '#4f7a4a';
+  for(let i=0;i<6;i++){ ctx.save(); ctx.translate(340, SPAWN.y - 50); ctx.rotate(-1.1 + i*0.45); ctx.beginPath(); ctx.ellipse(0,-60,16,60,0,0,6.283); ctx.fill(); ctx.restore(); }
+  // sunbeam
+  ctx.save(); ctx.globalAlpha = 0.16; ctx.fillStyle = '#fff6d8';
+  ctx.beginPath(); ctx.moveTo(1080, 200); ctx.lineTo(1080, 640); ctx.lineTo(200, H); ctx.lineTo(-200, H); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+function binTransform(G){
+  // wobble: rotate about the base centre + small horizontal jiggle
+  ctx.translate(G.cx + S.wobX, G.bottom); ctx.rotate(S.wobble); ctx.translate(-G.cx, -G.bottom);
+}
+function artToWorld(G, ax, ay){
+  const dw = BIN_TOP_W/(binBox.x1 - binBox.x0), dh = BIN_H/(binBox.y1 - binBox.y0);
+  return {x: G.cx - BIN_TOP_W/2 + (ax/ART - binBox.x0)*dw, y: G.top + (ay/ART - binBox.y0)*dh, sx: dw/ART, sy: dh/ART};
+}
+function drawBinArt(G){
+  if(IMG.bin){
+    const bw = binBox.x1 - binBox.x0, bh = binBox.y1 - binBox.y0;
+    const dw = BIN_TOP_W / bw, dh = BIN_H / bh;
+    ctx.drawImage(IMG.bin, G.cx - BIN_TOP_W/2 - binBox.x0*dw, G.top - binBox.y0*dh, dw, dh);
+  } else {
+    const g = ctx.createLinearGradient(G.cx - BIN_TOP_W/2, 0, G.cx + BIN_TOP_W/2, 0);
+    g.addColorStop(0,'#5f6366'); g.addColorStop(0.35,'#a7abae'); g.addColorStop(0.55,'#8a8e91'); g.addColorStop(1,'#55595c');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.moveTo(G.cx - BIN_TOP_W/2, G.rimY); ctx.lineTo(G.cx + BIN_TOP_W/2, G.rimY);
+    ctx.lineTo(G.botR.x, G.bottom); ctx.lineTo(G.botL.x, G.bottom); ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = 'rgba(40,42,44,0.35)'; ctx.lineWidth = 4;
+    for(const f of [0.3, 0.62, 0.9]){
+      const y = G.top + BIN_H*f, hw = BIN_TOP_W/2 + (BIN_BOT_W-BIN_TOP_W)/2*f;
+      ctx.beginPath(); ctx.moveTo(G.cx - hw, y); ctx.lineTo(G.cx + hw, y); ctx.stroke();
+    }
+    const m = mouthWorld(G);
+    ctx.fillStyle = '#3c3f41'; ctx.beginPath(); ctx.ellipse(m.cx, m.cy, m.rx, m.ry, 0, 0, 6.283); ctx.fill();
+    ctx.strokeStyle = '#a7abae'; ctx.lineWidth = LIP_R*1.6; ctx.stroke();
+  }
+}
+function mouthWorld(G){
+  const c = artToWorld(G, MOUTH.cx, MOUTH.cy);
+  return {cx: c.x, cy: c.y, rx: MOUTH.rx*c.sx, ry: MOUTH.ry*c.sy};
+}
+function drawBin(G, layer){
+  ctx.save();
+  binTransform(G);
+  if(layer === 'back'){
+    // floor shadow + whole bin (its back rim and dark mouth sit behind a dropping ball)
+    ctx.fillStyle = 'rgba(40,25,10,0.25)';
+    ctx.beginPath(); ctx.ellipse(G.cx + 14, G.bottom - 2, BIN_BOT_W*0.62, 16, 0, 0, 6.283); ctx.fill();
+    drawBinArt(G);
+  } else {
+    // front rim + body only: clip to everything below the lower arc of the mouth opening
+    const m = mouthWorld(G), L = G.cx - BIN_TOP_W, Rr = G.cx + BIN_TOP_W;
+    ctx.beginPath();
+    ctx.moveTo(L, m.cy); ctx.lineTo(m.cx - m.rx, m.cy);
+    ctx.ellipse(m.cx, m.cy, m.rx, m.ry, 0, Math.PI, 0, true);
+    ctx.lineTo(Rr, m.cy); ctx.lineTo(Rr, G.bottom + 40); ctx.lineTo(L, G.bottom + 40); ctx.closePath();
+    ctx.clip();
+    drawBinArt(G);
+  }
+  ctx.restore();
+}
+function drawRimRing(G){
+  // hollow golden rim flash: thin stroked ring on the metal lip that pulses then fades (~0.45s)
+  const k = S.rimRing; if(k <= 0) return;
+  const m = mouthWorld(G), e = 1 - k;
+  ctx.save(); binTransform(G);
+  ctx.globalAlpha = Math.min(1, k*1.6);
+  ctx.strokeStyle = PAL.gold; ctx.shadowColor = PAL.gold; ctx.shadowBlur = 22*k;
+  ctx.lineWidth = 3 + 4*k;
+  const grow = 1 + 0.06*e;
+  ctx.beginPath(); ctx.ellipse(m.cx, m.cy, (m.rx + LIP_R)*grow, (m.ry + LIP_R*0.7)*grow, 0, 0, 6.283); ctx.stroke();
+  ctx.restore();
+}
+
+function drawBall(b){
+  ctx.save();
+  ctx.translate(b.x, b.y); ctx.rotate(b.rot);
+  if(IMG.ball){
+    const s = BALL_R*2.3; ctx.drawImage(IMG.ball, -s/2, -s/2, s, s);
+  } else {
+    ctx.fillStyle = PAL.paper; ctx.strokeStyle = '#bdbab2'; ctx.lineWidth = 3;
+    ctx.beginPath();
+    for(let i=0;i<11;i++){ const a = i/11*6.283, r = BALL_R*(0.9 + 0.12*Math.sin(i*2.7)); ctx.lineTo(Math.cos(a)*r, Math.sin(a)*r); }
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = '#cfccc4'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(-22,-10); ctx.lineTo(-4,4); ctx.lineTo(18,-14); ctx.moveTo(-4,4); ctx.lineTo(2,26); ctx.moveTo(-26,14); ctx.lineTo(-8,20); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawAimArc(vx, vy, alpha){
+  let x = SPAWN.x, y = SPAWN.y; const dt = 1/60, dragF = DRAG;
+  ctx.save(); ctx.fillStyle = `rgba(30,29,27,${0.55*alpha})`;
+  for(let i=0;i<40;i++){
+    vy += GRAVITY*dt; vx *= dragF; vy *= dragF; x += vx*dt; y += vy*dt;
+    if(i%2===0){ ctx.beginPath(); ctx.arc(x,y, 7 - i*0.12, 0, 6.283); ctx.fill(); }
+    if(y > FLOOR_Y) break;
+  }
+  ctx.restore();
+}
+
+function drawHUD(){
+  // score panel - hangs from the real screen top + safe-area inset
+  ctx.save();
+  ctx.translate(0, hudTop());
+  ctx.fillStyle = 'rgba(30,29,27,0.78)';
+  rr(36, 46, 330, 120, 26); ctx.fill();
+  ctx.fillStyle = '#cfcac0'; ctx.font = '600 30px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+  ctx.textBaseline = 'top'; ctx.fillText('SCORE', 64, 64);
+  ctx.fillStyle = '#fff'; ctx.font = '800 60px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+  ctx.fillText(String(S.score), 64, 96);
+  // timer
+  const t = Math.ceil(S.time), low = S.time < 5.5 && S.phase==='play';
+  ctx.fillStyle = low ? `rgba(180,40,30,${0.8+0.2*Math.sin(S.clock*12)})` : 'rgba(30,29,27,0.78)';
+  rr(W-266, 46, 230, 120, 26); ctx.fill();
+  ctx.fillStyle = '#cfcac0'; ctx.font = '600 30px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+  ctx.textAlign = 'right'; ctx.fillText('TIME', W-64, 64);
+  ctx.fillStyle = '#fff'; ctx.font = '800 60px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+  ctx.fillText('0:' + String(t).padStart(2,'0'), W-64, 96);
+  // timer bar
+  ctx.fillStyle = 'rgba(30,29,27,0.25)'; rr(36, 182, W-72, 14, 7); ctx.fill();
+  ctx.fillStyle = low ? '#c0392b' : PAL.oak; rr(36, 182, (W-72)*Math.max(0,S.time/ROUND_TIME), 14, 7); ctx.fill();
+  // streak
+  const m = multFor(S.streak);
+  ctx.textAlign = 'center';
+  if(S.streak > 0){
+    ctx.fillStyle = m > 1 ? PAL.gold : 'rgba(30,29,27,0.78)';
+    const pulse = 1 + 0.08*S.goldFlash;
+    ctx.save(); ctx.translate(W/2, 106); ctx.scale(pulse,pulse);
+    rr(-150, -50, 300, 100, 50); ctx.fill();
+    ctx.fillStyle = m > 1 ? PAL.black : '#fff';
+    ctx.font = '800 44px system-ui, -apple-system, Segoe UI, Roboto, sans-serif'; ctx.textBaseline='middle';
+    ctx.fillText((m>1 ? 'x'+m+'  ' : '') + '🔥 ' + S.streak, 0, 2);
+    ctx.restore();
+  }
+  if(DEMO){
+    ctx.fillStyle = 'rgba(30,29,27,0.55)'; ctx.font = '600 26px system-ui, sans-serif'; ctx.textBaseline='top';
+    ctx.fillText('DEMO', W/2, 168);
+  }
+  ctx.restore();
+}
+
+function wrapText(text, maxW){
+  const words = String(text).split(/\s+/), lines = []; let line = '';
+  for(const w of words){ const t = line ? line+' '+w : w; if(ctx.measureText(t).width > maxW && line){ lines.push(line); line = w; } else line = t; }
+  if(line) lines.push(line); return lines;
+}
+
+function drawBubble(){
+  const B = S.bubble; if(!B || B.kind === 'over') return;
+  const a = Math.min(1, B.t/0.12) * Math.min(1, (B.dur - B.t)/0.3);
+  const pop = 1 + 0.12*Math.max(0, 1 - B.t/0.15);
+  ctx.save(); ctx.globalAlpha = Math.max(0,a);
+  ctx.font = '700 46px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+  const maxTW = 470;
+  const lines = wrapText(B.text, maxTW), lh = 56;
+  const bw = Math.min(maxTW + 70, Math.max(...lines.map(l=>ctx.measureText(l).width)) + 70), bh = lines.length*lh + 46;
+  // clear wall between the framed print (x<=270, y 400-620) and the shelf (x>=1000), below the HUD
+  const left = 330, cx = Math.min(left + bw/2, 960 - bw/2), cy = Math.max(hudTop() + 260 + bh/2, 560 - bh/2);
+  ctx.translate(cx, cy); ctx.scale(pop,pop); ctx.rotate(B.kind==='miss' ? -0.025 : 0.02);
+  ctx.fillStyle = B.kind==='miss' ? '#FFFFFF' : '#1E1D1B';
+  ctx.shadowColor = 'rgba(0,0,0,0.25)'; ctx.shadowBlur = 20; ctx.shadowOffsetY = 6;
+  rr(-bw/2, -bh/2, bw, bh, 34); ctx.fill();
+  // tail on the left edge, pointing down-left toward the desk thrower
+  const ty = Math.min(bh/2 - 30, 10);
+  ctx.beginPath(); ctx.moveTo(-bw/2 + 6, ty - 24); ctx.lineTo(-bw/2 - 52, ty + 48); ctx.lineTo(-bw/2 + 10, ty + 18); ctx.closePath(); ctx.fill();
+  ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+  ctx.strokeStyle = B.kind==='miss' ? PAL.black : PAL.gold; ctx.lineWidth = 5;
+  rr(-bw/2, -bh/2, bw, bh, 34); ctx.stroke();
+  ctx.fillStyle = B.kind==='miss' ? PAL.black : '#fff'; ctx.textAlign='center'; ctx.textBaseline='middle';
+  lines.forEach((l,i)=>ctx.fillText(l, 0, -((lines.length-1)*lh)/2 + i*lh));
+  ctx.restore();
+}
+
+function drawPopups(){
+  ctx.save(); ctx.textAlign='center'; ctx.textBaseline='middle';
+  for(const p of S.popups){
+    const a = 1 - p.t/1.2, y = p.y - p.t*120;
+    ctx.globalAlpha = Math.max(0,a);
+    ctx.font = '900 56px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+    ctx.lineWidth = 10; ctx.strokeStyle = PAL.black; ctx.strokeText(p.text, p.x, y);
+    ctx.fillStyle = p.miss ? '#ff8a7a' : (p.gold ? PAL.gold : '#fff'); ctx.fillText(p.text, p.x, y);
+  }
+  ctx.restore();
+}
+
+function drawCenterCard(title, sub, lines, btn){
+  ctx.save();
+  ctx.fillStyle = 'rgba(30,29,27,0.55)'; ctx.fillRect(-4000,-4000,W+8000,H+8000);
+  ctx.fillStyle = PAL.wall; ctx.shadowColor='rgba(0,0,0,0.35)'; ctx.shadowBlur=40;
+  rr(110, 560, W-220, 760, 40); ctx.fill(); ctx.shadowBlur = 0;
+  ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillStyle = PAL.black;
+  ctx.font = '900 104px system-ui, -apple-system, Segoe UI, Roboto, sans-serif'; ctx.fillText(title, W/2, 680);
+  ctx.font = '600 40px system-ui, -apple-system, Segoe UI, Roboto, sans-serif'; ctx.fillStyle = '#4a4741';
+  wrapText(sub, 740).forEach((l,i)=>ctx.fillText(l, W/2, 790 + i*52));
+  ctx.fillStyle = PAL.black; ctx.font = '700 46px system-ui, -apple-system, Segoe UI, Roboto, sans-serif';
+  lines.forEach((l,i)=>ctx.fillText(l, W/2, 960 + i*70));
+  if(btn){
+    const pulse = 1 + 0.03*Math.sin(S.clock*5);
+    ctx.save(); ctx.translate(W/2, 1215); ctx.scale(pulse,pulse);
+    ctx.fillStyle = PAL.black; rr(-250, -55, 500, 110, 55); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = '800 46px system-ui, -apple-system, Segoe UI, Roboto, sans-serif'; ctx.fillText(btn, 0, 2);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawFinger(){
+  // instruction hand / demo finger trail
+  let f = null;
+  if(S.demoFinger){ f = {p: Math.min(1, S.demoFinger.t/0.2), vx:S.demoFinger.vx, vy:S.demoFinger.vy, a: 1 - S.demoFinger.t/0.5}; }
+  else if(S.phase === 'title' || (S.phase==='play' && S.shots===0 && !DEMO && S.ball && S.ball.state==='ready')){
+    const ph = (S.clock % 1.6)/1.6; f = {p: Math.min(1, ph/0.6), vx: 1100, vy: -1500, a: ph<0.8 ? 1 : (1-ph)/0.2};
+  }
+  if(!f) return;
+  const L = 0.13, x = SPAWN.x + f.vx*L*f.p, y = SPAWN.y + f.vy*L*f.p;
+  ctx.save(); ctx.globalAlpha = Math.max(0, f.a)*0.85;
+  ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 14; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(SPAWN.x, SPAWN.y); ctx.lineTo(x, y); ctx.stroke();
+  ctx.fillStyle = '#fff'; ctx.strokeStyle = PAL.black; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(x, y, 30, 0, 6.283); ctx.fill(); ctx.stroke();
+  ctx.restore();
+}
+
+function render(){
+  ctx.setTransform(1,0,0,1,0,0);
+  ctx.fillStyle = PAL.wall; ctx.fillRect(0,0,cv.width,cv.height);
+  // letterbox floor colour below the world
+  ctx.fillStyle = PAL.oak; ctx.fillRect(0, (offY + (FLOOR_Y-120)*scale)*dpr, cv.width, cv.height);
+  let sx = 0, sy = 0;
+  if(S.shake > 0){ sx = (Math.random()*2-1)*S.shake*30; sy = (Math.random()*2-1)*S.shake*20; }
+  ctx.setTransform(scale*dpr, 0, 0, scale*dpr, (offX + sx*scale)*dpr, (offY + sy*scale)*dpr);
+  drawBackground();
+
+  const G = bin();
+  const b = S.ball;
+  drawBin(G, 'back');
+  if(b && b.state === 'in'){
+    // scored: ball drops through the mouth, in front of the back rim and behind the front rim/body
+    drawBall(b);
+    drawBin(G, 'front');
+  }
+  drawRimRing(G);
+  if(b && b.state !== 'in'){
+    // contact shadow
+    const h = Math.max(0, FLOOR_Y - b.y - BALL_R);
+    ctx.fillStyle = `rgba(40,25,10,${0.22*Math.max(0,1-h/900)})`;
+    ctx.beginPath(); ctx.ellipse(b.x, FLOOR_Y - 4, BALL_R*(1 + h/1400), 10, 0, 0, 6.283); ctx.fill();
+    drawBall(b);
+  }
+  // aim arc: live while dragging, lingers 0.25s after release
+  if(drag && S.ball && S.ball.state === 'ready'){
+    const dx = drag.cur.x - drag.start.x, dy = drag.cur.y - drag.start.y;
+    if(Math.hypot(dx,dy) > 30 && dy < -10){ const v = dragVelocity(drag); drawAimArc(v.vx, v.vy, 1); }
+  } else if(S.aim && S.aimFade > 0){ drawAimArc(S.aim.vx, S.aim.vy, S.aimFade/0.25); }
+
+  drawFinger();
+  drawPopups();
+  if(S.phase !== 'title') drawHUD();
+  drawBubble();
+
+  if(S.phase === 'title'){
+    drawCenterCard(COPY.title, COPY.tagline, ['Flick the paper up toward the bin.', 'Swish +100 · Rim-in +75', 'Streaks: x2 at 3, x3 at 5'], 'FLICK TO START');
+  } else if(S.phase === 'over'){
+    const acc = S.shots ? Math.round(S.makes/S.shots*100) : 0;
+    drawCenterCard('Score ' + S.score, COPY.gameover,
+      [S.makes + ' / ' + S.shots + ' in the bin (' + acc + '%)', 'Best: ' + S.best],
+      DEMO ? 'RESTARTING…' : 'TAP TO RETRY');
+  }
+}
+
+// ---------- Loop ----------
+let last = performance.now();
+function frame(now){
+  let dt = (now - last)/1000; last = now;
+  if(dt > 0.05) dt = 0.05; if(dt < 0) dt = 0;
+  update(dt); render();
+  requestAnimationFrame(frame);
+}
+newBall();
+requestAnimationFrame(frame);
+
+// expose for debugging
+window.__rimshot = S;
+})();
+</script>
+</body>
+</html>
