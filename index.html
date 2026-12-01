@@ -500,6 +500,56 @@ function update(dt){
 // ---------- Rendering ----------
 function rr(x,y,w,h,r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
 
+// Side fill for wide viewports: a 1px-wide column holding the art's plain wall/floor tone per row
+// (median of the centre band, lightly smoothed). Built once; falls back to fixed tones if the canvas is tainted.
+let _sideCol = null, _feather = {};
+function sideColumn(im){
+  if(_sideCol) return _sideCol;
+  const c = document.createElement('canvas'); c.width = 1; c.height = H;
+  const cx = c.getContext('2d');
+  try{
+    const t = document.createElement('canvas'); t.width = 480; t.height = H;
+    const tx = t.getContext('2d'); tx.drawImage(im, im.width*300/W, 0, im.width*480/W, im.height, 0, 0, 480, H);
+    const d = tx.getImageData(0, 0, 480, H).data, rows = [];
+    for(let y = 0; y < H; y++){
+      const r = [], g = [], b = [];
+      for(let x = 0; x < 480; x += 4){ const i = (y*480 + x)*4; r.push(d[i]); g.push(d[i+1]); b.push(d[i+2]); }
+      const med = a => { a.sort((p,q)=>p-q); return a[a.length>>1]; };
+      rows.push([med(r), med(g), med(b)]);
+    }
+    // find the wall/floor line (largest brightness drop), then smooth each side heavily without crossing it
+    const lum = q => q[0]*0.3 + q[1]*0.59 + q[2]*0.11;
+    let fl = Math.round(H*0.65), best = 0;
+    for(let y = Math.round(H*0.45); y < Math.round(H*0.8); y++){ const dd = lum(rows[y-3]) - lum(rows[y+3]); if(dd > best){ best = dd; fl = y; } }
+    const out = cx.createImageData(1, H), R = 70;
+    for(let y = 0; y < H; y++){
+      const lo = y < fl ? 0 : fl + 2, hi = y < fl ? fl - 4 : H - 1;
+      let s0 = 0, s1 = 0, s2 = 0, n = 0;
+      for(let k = -R; k <= R; k += 2){ const q = rows[Math.min(hi, Math.max(lo, y+k))]; s0 += q[0]; s1 += q[1]; s2 += q[2]; n++; }
+      out.data[y*4] = s0/n; out.data[y*4+1] = s1/n; out.data[y*4+2] = s2/n; out.data[y*4+3] = 255;
+    }
+    cx.putImageData(out, 0, 0);
+  }catch(e){
+    const g = cx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#d4c5b6'); g.addColorStop(0.55, '#efd5b9'); g.addColorStop(0.65, '#e0c8af');
+    g.addColorStop(0.652, '#c3885a'); g.addColorStop(1, '#ba7c4a');
+    cx.fillStyle = g; cx.fillRect(0, 0, 1, H);
+  }
+  return (_sideCol = c);
+}
+function featherCanvas(col, F, left){
+  const key = left ? 'L' : 'R';
+  if(_feather[key]) return _feather[key];
+  const c = document.createElement('canvas'); c.width = F; c.height = H;
+  const cx = c.getContext('2d');
+  cx.drawImage(col, 0, 0, 1, H, 0, 0, F, H);
+  cx.globalCompositeOperation = 'destination-in';
+  const g = cx.createLinearGradient(left ? 0 : F, 0, left ? F : 0, 0);
+  g.addColorStop(0, 'rgba(0,0,0,1)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+  cx.fillStyle = g; cx.fillRect(0, 0, F, H);
+  return (_feather[key] = c);
+}
+
 function drawBackground(){
   if(IMG.bg){
     const im = IMG.bg, sx = im.width/W, sy = im.height/H;
@@ -513,15 +563,20 @@ function drawBackground(){
       if(extT > h) ctx.drawImage(im, 0, h*sy - 1, im.width, 1, 0, h, W, extT - h);  // stretch last row beyond
       ctx.restore();
     }
-    // Viewport wider than 9:16: mirror the sides outward.
+    // Viewport wider than 9:16: show the room once, centred; fill the sides with plain wall/floor
+    // tones sampled from the art (no mirroring), with a soft feather + shadow at the art edges.
     if(offX > 0.5){
-      const w = Math.min(extS, W*0.5);
-      ctx.save(); ctx.scale(-1,1);
-      ctx.drawImage(im, 0, 0, w*sx, im.height, 0, 0, w, H);
-      ctx.restore();
-      ctx.save(); ctx.translate(2*W, 0); ctx.scale(-1,1);
-      ctx.drawImage(im, im.width - w*sx, 0, w*sx, im.height, W, 0, w, H);
-      ctx.restore();
+      const col = sideColumn(im);
+      ctx.drawImage(col, 0, 0, 1, H, -extS, 0, extS, H);     // left fill
+      ctx.drawImage(col, 0, 0, 1, H, W, 0, extS, H);         // right fill
+      const F = 56;                                          // feather the art edge into the fill
+      ctx.drawImage(featherCanvas(col, F, true), 0, 0, F, H);
+      ctx.drawImage(featherCanvas(col, F, false), W - F, 0, F, H);
+      for(const [x0, x1] of [[0, -90], [W, W + 90]]){        // soft shadow cast outward
+        const g = ctx.createLinearGradient(x0, 0, x1, 0);
+        g.addColorStop(0, 'rgba(60,40,20,0.16)'); g.addColorStop(1, 'rgba(60,40,20,0)');
+        ctx.fillStyle = g; ctx.fillRect(Math.min(x0, x1), 0, 90, H);
+      }
     }
     return;
   }
